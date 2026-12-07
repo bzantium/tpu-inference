@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 from itertools import islice
 from typing import (Any, Callable, Iterable, List, Literal, NamedTuple,
                     Optional, Tuple, TypedDict)
@@ -25,6 +26,7 @@ from transformers import PretrainedConfig
 from vllm.config import VllmConfig
 from vllm.model_executor.models.gemma4_mm import \
     Gemma4ForConditionalGeneration as PtGemma4MM
+from vllm.model_executor.models.utils import WeightsMapper
 
 from tpu_inference.layers.common.attention_interface import \
     sharded_flash_attention
@@ -40,8 +42,9 @@ from tpu_inference.models.jax.jax_intermediate_tensor import \
     JaxIntermediateTensors
 from tpu_inference.models.jax.utils.multi_modal_utils import \
     merge_multimodal_embeddings
-from tpu_inference.models.jax.utils.weight_utils import (LoadableWithIterator,
-                                                         StandardWeightLoader)
+from tpu_inference.models.jax.utils.weight_utils import (
+    JaxAutoWeightsLoader, LoadableWithIterator, StandardWeightLoader,
+    load_nnx_param_from_reshaped_torch)
 from tpu_inference.utils import get_mesh_shape_product
 
 logger = init_logger(__name__)
@@ -137,7 +140,8 @@ class Gemma4VisionFlashAttention(JaxModule):
                  dtype: jnp.dtype,
                  rng: nnx.Rngs,
                  mesh: Mesh,
-                 quant_config: Optional[VllmQuantConfig] = None):
+                 quant_config: Optional[VllmQuantConfig] = None,
+                 prefix: str = ""):
         self.features = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = getattr(config, "num_key_value_heads",
@@ -158,21 +162,24 @@ class Gemma4VisionFlashAttention(JaxModule):
                                     init_fn,
                                     (None, ShardingAxisName.VIT_MODEL, None)),
                                 rngs=rng,
-                                quant_config=quant_config)
+                                quant_config=quant_config,
+                                prefix=f"{prefix}.q_proj.linear")
         self.k_proj = JaxEinsum(
             "BTD,DKH->BTKH", (self.features, self.num_kv_heads, self.head_dim),
             param_dtype=dtype,
             kernel_init=nnx.with_partitioning(
                 init_fn, (None, ShardingAxisName.VIT_MODEL, None)),
             rngs=rng,
-            quant_config=quant_config)
+            quant_config=quant_config,
+            prefix=f"{prefix}.k_proj.linear")
         self.v_proj = JaxEinsum(
             "BTD,DKH->BTKH", (self.features, self.num_kv_heads, self.head_dim),
             param_dtype=dtype,
             kernel_init=nnx.with_partitioning(
                 init_fn, (None, ShardingAxisName.VIT_MODEL, None)),
             rngs=rng,
-            quant_config=quant_config)
+            quant_config=quant_config,
+            prefix=f"{prefix}.v_proj.linear")
         self.o_proj = JaxEinsum("BTNH,NHD->BTD",
                                 (self.num_heads, self.head_dim, self.features),
                                 param_dtype=dtype,
@@ -180,7 +187,8 @@ class Gemma4VisionFlashAttention(JaxModule):
                                     init_fn,
                                     (ShardingAxisName.VIT_MODEL, None, None)),
                                 rngs=rng,
-                                quant_config=quant_config)
+                                quant_config=quant_config,
+                                prefix=f"{prefix}.o_proj.linear")
 
         self.q_norm = JaxRmsNorm(self.head_dim,
                                  param_dtype=dtype,
@@ -272,7 +280,12 @@ class Gemma4VisionPatchEmbedder(JaxModule):
     adding factorized positional embeddings.
     """
 
-    def __init__(self, config, dtype, rngs: nnx.Rngs, quant_config=None):
+    def __init__(self,
+                 config,
+                 dtype,
+                 rngs: nnx.Rngs,
+                 quant_config=None,
+                 prefix: str = ""):
         self.config = config
         self.dtype = dtype
 
@@ -287,12 +300,15 @@ class Gemma4VisionPatchEmbedder(JaxModule):
             bias_init=None,
             rngs=rngs,
             quant_config=quant_config,
-            prefix="input_proj",
+            prefix=f"{prefix}.input_proj",
         )
 
         self.position_embedding_table = nnx.Param(
             jax.random.normal(rngs.params(), (10240, 2, config.hidden_size),
-                              dtype=dtype))
+                              dtype=dtype),
+            # PyTorch (2, 10240, hidden) -> JAX (10240, 2, hidden)
+            weight_loader=functools.partial(load_nnx_param_from_reshaped_torch,
+                                            permute_dims=(1, 0, 2)))
 
     def _factorized_posemb(self, pixel_position_ids: jax.Array) -> jax.Array:
         posemb = self.position_embedding_table.get_value()
@@ -334,7 +350,8 @@ class Gemma4VisionMLP(JaxModule):
                  config: PretrainedConfig,
                  dtype: jnp.dtype,
                  rng: nnx.Rngs,
-                 quant_config: Optional[VllmQuantConfig] = None):
+                 quant_config: Optional[VllmQuantConfig] = None,
+                 prefix: str = ""):
         self.features = config.hidden_size
         self.hidden_dim = config.intermediate_size
 
@@ -347,6 +364,7 @@ class Gemma4VisionMLP(JaxModule):
             bias_init=None,
             rngs=rng,
             quant_config=quant_config,
+            prefix=f"{prefix}.gate_proj.linear",
         )
 
         self.up_proj = JaxEinsum(
@@ -358,6 +376,7 @@ class Gemma4VisionMLP(JaxModule):
             bias_init=None,
             rngs=rng,
             quant_config=quant_config,
+            prefix=f"{prefix}.up_proj.linear",
         )
 
         self.down_proj = JaxEinsum(
@@ -367,6 +386,7 @@ class Gemma4VisionMLP(JaxModule):
             kernel_init=nnx.with_partitioning(
                 init_fn, (ShardingAxisName.VIT_MODEL, None)),
             bias_init=None,
+            prefix=f"{prefix}.down_proj.linear",
             rngs=rng,
             quant_config=quant_config,
         )
@@ -383,7 +403,8 @@ class Gemma4VisionEncoderLayer(JaxModule):
                  dtype: jnp.dtype,
                  rng: nnx.Rngs,
                  mesh: Mesh,
-                 quant_config: Optional[VllmQuantConfig] = None):
+                 quant_config: Optional[VllmQuantConfig] = None,
+                 prefix: str = ""):
         self.input_layernorm = JaxRmsNorm(config.hidden_size,
                                           param_dtype=dtype,
                                           scale_init=nnx.with_partitioning(
@@ -391,8 +412,13 @@ class Gemma4VisionEncoderLayer(JaxModule):
                                           rngs=rng,
                                           quant_config=quant_config)
 
-        self.self_attn = Gemma4VisionFlashAttention(config, dtype, rng, mesh,
-                                                    quant_config)
+        self.self_attn = Gemma4VisionFlashAttention(
+            config,
+            dtype,
+            rng,
+            mesh,
+            quant_config,
+            prefix=f"{prefix}.self_attn")
 
         self.post_attention_layernorm = JaxRmsNorm(
             config.hidden_size,
@@ -407,7 +433,11 @@ class Gemma4VisionEncoderLayer(JaxModule):
             scale_init=nnx.with_partitioning(init_fn, (None, )),
             rngs=rng,
             quant_config=quant_config)
-        self.mlp = Gemma4VisionMLP(config, dtype, rng, quant_config)
+        self.mlp = Gemma4VisionMLP(config,
+                                   dtype,
+                                   rng,
+                                   quant_config,
+                                   prefix=f"{prefix}.mlp")
         self.post_feedforward_layernorm = JaxRmsNorm(
             config.hidden_size,
             param_dtype=dtype,
@@ -483,19 +513,29 @@ class Gemma4VisionModel(JaxModule):
                  dtype: jnp.dtype,
                  rng: nnx.Rngs,
                  mesh: Mesh,
-                 quant_config: Optional[VllmQuantConfig] = None):
+                 quant_config: Optional[VllmQuantConfig] = None,
+                 prefix: str = "vision_tower"):
         self.config = config
 
         self.dtype = dtype
         self.mesh = mesh
 
         self.patch_embedder = Gemma4VisionPatchEmbedder(
-            config, dtype, rng, quant_config)
+            config,
+            dtype,
+            rng,
+            quant_config,
+            prefix=f"{prefix}.patch_embedder")
 
         num_layers = getattr(config, "num_hidden_layers", 32)
         self.start_layer, self.end_layer, self.layers = make_layers(
-            num_layers, lambda *_: Gemma4VisionEncoderLayer(
-                config, dtype, rng, self.mesh, quant_config))
+            num_layers, lambda i: Gemma4VisionEncoderLayer(
+                config,
+                dtype,
+                rng,
+                self.mesh,
+                quant_config,
+                prefix=f"{prefix}.encoder.layers.{i}"))
 
         self.pooler = Gemma4VisionPooler(config, dtype)
 
@@ -568,6 +608,49 @@ class Gemma4MultimodalEmbedder(JaxModule):
         return x
 
 
+class Gemma4MmModel(JaxModule):
+    """Gemma4 multimodal model combining text backbone and vision encoder.
+
+    Mirrors the HF checkpoint layout:
+      model.language_model.layers.*  — transformer text layers
+      model.vision_tower.*           — SigLIP encoder
+      model.embed_vision.*           — vision-text projection
+    """
+
+    def __init__(self,
+                 vllm_config: VllmConfig,
+                 rng: nnx.Rngs,
+                 mesh: Mesh,
+                 prefix: str = "model"):
+        model_config = vllm_config.model_config
+        vision_config = model_config.hf_config.vision_config
+
+        self.language_model = Gemma4Model(
+            vllm_config=vllm_config,
+            rng=rng,
+            mesh=mesh,
+            prefix=prefix + ".language_model",
+        )
+
+        self.vision_tower = Gemma4VisionModel(
+            config=vision_config,
+            dtype=model_config.dtype,
+            rng=rng,
+            quant_config=vllm_config.quant_config,
+            mesh=mesh,
+            prefix=f"{prefix}.vision_tower",
+        )
+
+        self.embed_vision = Gemma4MultimodalEmbedder(
+            vision_hidden_size=vision_config.hidden_size,
+            text_hidden_size=model_config.hf_config.text_config.hidden_size,
+            dtype=model_config.dtype,
+            rng=rng,
+            quant_config=vllm_config.quant_config,
+            prefix=f"{prefix}.embed_vision",
+        )
+
+
 class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
     packed_modules_mapping = Gemma4ForCausalLM.packed_modules_mapping
     WeightLoader = StandardWeightLoader
@@ -584,7 +667,7 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
 
         vllm_config.sharding_config.apply_vision_sharding()
 
-        self.model = Gemma4Model(
+        self.model = Gemma4MmModel(
             vllm_config=vllm_config,
             rng=rng,
             mesh=mesh,
@@ -598,27 +681,12 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
         self.max_soft_tokens = vision_config.default_output_length
         self.patch_pixels = vision_config.patch_size**2 * 3
 
-        self.vision_tower = Gemma4VisionModel(
-            config=vision_config,
-            dtype=model_config.dtype,
-            rng=rng,
-            quant_config=vllm_config.quant_config,
-            mesh=mesh)
-
-        self.embed_vision = Gemma4MultimodalEmbedder(
-            vision_hidden_size=vision_config.hidden_size,
-            text_hidden_size=model_config.hf_config.text_config.hidden_size,
-            dtype=model_config.dtype,
-            rng=rng,
-            quant_config=vllm_config.quant_config,
-            prefix="embed_vision")
-
         self.final_logit_softcapping = getattr(
             model_config.hf_config.text_config, "final_logit_softcapping",
             None)
 
         if not model_config.hf_config.tie_word_embeddings:
-            if self.model.is_last_rank:
+            if self.model.language_model.is_last_rank:
                 vocab_size = model_config.get_vocab_size()
                 hidden_size = model_config.hf_config.text_config.hidden_size
                 from tpu_inference.layers.jax.linear import JaxLmHead
@@ -636,76 +704,44 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
                 self.lm_head = PPMissingLayer()
 
     def load_weights(self, weights: Iterable[Tuple[str, Any]]):
-
-        def map_name(name: str) -> str:
-            # Gemma 4 multimodal remappings
-            name = name.replace("model.embed_vision.", "embed_vision.")
-            name = name.replace("model.vision_tower.encoder.", "vision_tower.")
-            name = name.replace("model.vision_tower.", "vision_tower.")
-
-            if "vision_tower.layers." in name:
-                name = name.replace(".linear.weight", ".weight")
-
-            # Text model remapping
-            name = name.replace("model.language_model.", "model.")
-            if "model.lm_head" in name:
-                name = name.replace("model.lm_head", "lm_head")
-
-            return name
-
-        def process_tensor(mapped_name, tensor):
-            if "position_embedding_table" in mapped_name:
-                # PyTorch (2, 10240, hidden) -> JAX (10240, 2, hidden)
-                return tensor.transpose(0, 1)
-
-            return tensor
-
-        def filter_weights(weights_iterator):
-            import re
-            for name, weight in weights_iterator:
-                mapped_name = map_name(name)
-
-                # Skip audio tower weights — audio path is deferred for
-                # E-family. Audio re-introduction is a separate follow-up.
-                if "audio_tower" in mapped_name or "embed_audio" in mapped_name:
-                    continue
-
-                # Skip activation-calibration metadata that ships in E2B/E4B
-                # HF checkpoints (vision tower) but isn't a JAX parameter.
-                # The JAX vision module doesn't track these min/max scalars.
-                if any(
-                        mapped_name.endswith(suffix) for suffix in (
-                            ".input_max",
-                            ".input_min",
-                            ".output_max",
-                            ".output_min",
-                        )):
-                    continue
-
-                # Handle packed QKV weights for the text tower when the model uses separate projections (e.g. k_eq_v layers)
-                if "qkv_proj" in mapped_name and "model.layers." in mapped_name:
-                    m = re.search(r"layers\.(\d+)\.", mapped_name)
-                    if m:
-                        layer_idx = int(m.group(1))
-                        if self.model.start_layer <= layer_idx < self.model.end_layer:
-                            jax_attn = self.model.layers[layer_idx].self_attn
-
-                            if jax_attn.qkv_proj is None:
-                                continue
-
-                yield mapped_name, process_tensor(mapped_name, weight)
-
-        return super().load_weights(filter_weights(weights))
+        # Remap checkpoint names to Python attr paths.  self.model makes
+        # "model.*" resolve naturally (has_model_child=True), so no prefix
+        # stripping is needed for the text/vision/embed weights.
+        # vision_tower.encoder.* is a checkpoint-only sub-level; .linear is
+        # a checkpoint-only wrapper on vision attention projections.
+        # model.lm_head lives at the top level in the JAX model.
+        mapper = WeightsMapper(
+            orig_to_new_prefix={
+                "model.vision_tower.encoder.": "model.vision_tower.",
+                "model.lm_head.": "lm_head.",
+            },
+            orig_to_new_suffix={".linear.weight": ".weight"},
+        )
+        loader = JaxAutoWeightsLoader(
+            self,
+            skip_prefixes=(["lm_head"]
+                           if not hasattr(self, 'lm_head') else []),
+            skip_substrs=[
+                "audio_tower",
+                "embed_audio",
+                ".input_max",
+                ".input_min",
+                ".output_max",
+                ".output_min",
+            ],
+        )
+        return loader.load_weights(mapper.apply(weights))
 
     def embed_input_ids(self,
                         input_ids: jax.Array,
                         multimodal_embeddings: Optional[jax.Array] = None,
                         **kwargs) -> jax.Array:
-        inputs_embeds = self.model.embed_tokens(input_ids)
+        inputs_embeds = self.model.language_model.embed_tokens(input_ids)
         target_dtype = inputs_embeds.dtype
 
-        inputs_embeds = (inputs_embeds *
-                         self.model.embedding_scale).astype(target_dtype)
+        inputs_embeds = (
+            inputs_embeds *
+            self.model.language_model.embedding_scale).astype(target_dtype)
 
         if multimodal_embeddings is not None and multimodal_embeddings.shape[
                 0] > 0:
@@ -720,7 +756,7 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
                                    pixel_position_ids: jax.Array) -> jax.Array:
         input_mask = pixel_position_ids[..., 0] != -1
 
-        vision_outputs = self.vision_tower(
+        vision_outputs = self.model.vision_tower(
             pixel_values,
             input_mask=input_mask,
             pixel_position_ids=pixel_position_ids)
@@ -728,7 +764,7 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
         projected_vision_features = vision_outputs[0][0]
         pooler_mask = vision_outputs[0][1]
 
-        projected_vision_features = self.embed_vision(
+        projected_vision_features = self.model.embed_vision(
             projected_vision_features)
 
         seq_len = pooler_mask.shape[1]
@@ -871,18 +907,12 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
             mm_kwargs)
         if not isinstance(pixel_position_ids, torch.Tensor):
             return []
-        k = self.pooling_kernel_size
         specs = []
         for i in range(pixel_position_ids.shape[0]):
-            pid = pixel_position_ids[i]  # (num_patches, 2)
-            valid_patches = int((pid[:, 0]
-                                 != POSITIONS_PAD_VALUE).sum().item())
-            output_tokens = min(max(valid_patches // k**2, 1),
-                                self.max_soft_tokens)
             specs.append(
                 EncoderItemSpec(
                     input_size=pixel_position_ids.shape[1],
-                    output_tokens=output_tokens,
+                    output_tokens=self.max_soft_tokens,
                 ))
         return specs
 
@@ -912,12 +942,14 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
         raise NotImplementedError("Video not yet supported.")
 
     def prepare_encoder_cudagraph_capture_inputs(
-        self,
-        token_budget: int,
-        max_batch_size: int,
-        max_frames_per_batch: int,
-        device: torch.device,
-        dtype: torch.dtype,
+            self,
+            token_budget: int,
+            max_batch_size: int,
+            max_frames_per_batch: int,
+            device: torch.device,
+            dtype: torch.dtype,
+            path: str = "default",
+            axis_keys: tuple = (),
     ):
         from vllm.v1.worker.encoder_cudagraph_defs import \
             EncoderCudaGraphCaptureInputs
@@ -981,14 +1013,14 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
 
         input_mask = pixel_position_ids[..., 0] != POSITIONS_PAD_VALUE
 
-        vision_outputs = self.vision_tower(
+        vision_outputs = self.model.vision_tower(
             pixel_values,
             input_mask=input_mask,
             pixel_position_ids=pixel_position_ids,
         )
         projected = vision_outputs[0][0]
         pooler_mask = vision_outputs[0][1]
-        projected = self.embed_vision(projected)
+        projected = self.model.embed_vision(projected)
 
         seq_len = pooler_mask.shape[1]
         sort_indices = jnp.arange(seq_len)
@@ -1017,9 +1049,18 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
         batch_mm_kwargs=None,
     ) -> None:
         """Split batch encoder output into per-image entries in dest."""
+        k = self.pooling_kernel_size
+        pixel_position_ids = (batch_mm_kwargs.get("pixel_position_ids")
+                              if batch_mm_kwargs is not None else None)
         for local_idx, global_idx in enumerate(indices):
-            n = per_item_out_tokens[global_idx]
-            feat = output[local_idx, :n]
+            if pixel_position_ids is not None:
+                pid = pixel_position_ids[local_idx]
+                valid_patches = int((pid[:, 0]
+                                     != POSITIONS_PAD_VALUE).sum().item())
+                n = min(max(valid_patches // k**2, 1), self.max_soft_tokens)
+            else:
+                n = per_item_out_tokens[global_idx]
+            feat = output[local_idx][:n]
             if clone and hasattr(feat, 'clone'):
                 feat = feat.clone()
             dest[global_idx] = feat
@@ -1060,7 +1101,7 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
         is_multimodal = (input_ids == self.image_token_id
                          ) if input_ids is not None else None
 
-        kv_caches, x, expert_indices = self.model(
+        kv_caches, x, expert_indices = self.model.language_model(
             kv_caches,
             input_ids,
             attention_metadata,
@@ -1080,7 +1121,8 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
         if hasattr(self, 'lm_head'):
             logits = self.lm_head(hidden_states)
         else:
-            logits = self.model.embed_tokens.decode(hidden_states)
+            logits = self.model.language_model.embed_tokens.decode(
+                hidden_states)
 
         if self.final_logit_softcapping is not None:
             logits = jnp.tanh(
@@ -1116,7 +1158,7 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
                 dtype=jax_dtype,
             )
 
-            p = self.vision_tower.patch_embedder.patch_size
+            p = self.model.vision_tower.patch_embedder.patch_size
             h_p, w_p = h_input // p, w_input // p
             dummy_pixel_position_ids = jnp.ones((1, h_p * w_p, 2),
                                                 dtype=jnp.int32)

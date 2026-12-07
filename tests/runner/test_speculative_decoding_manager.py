@@ -160,6 +160,7 @@ class TestSpeculativeDecodingManager:
 
         req1 = CachedRequestState(req_id="req-1",
                                   prompt_token_ids=[1],
+                                  prefill_token_ids=[1],
                                   output_token_ids=[],
                                   sampling_params=mock_sampling_params,
                                   block_ids=([1], ),
@@ -170,6 +171,7 @@ class TestSpeculativeDecodingManager:
                                   generator=None)
         req2 = CachedRequestState(req_id="req-2",
                                   prompt_token_ids=[2],
+                                  prefill_token_ids=[2],
                                   output_token_ids=[],
                                   sampling_params=mock_sampling_params,
                                   block_ids=([2], ),
@@ -401,3 +403,173 @@ class TestSpeculativeDecodingManager:
         assert result == [[10, 11], [20, 21]]
         self.runner.drafter.prepare_inputs.assert_called_once()
         self.runner.drafter.propose.assert_called_once()
+
+    def test_propose_dflash_draft_token_ids(self):
+        """Tests the logic for proposing DFlash draft tokens."""
+        # 1. ===== Setup =====
+        from tpu_inference.spec_decode.jax.dflash import DFlashProposer
+        self.runner.drafter = MagicMock(spec=DFlashProposer)
+        self.runner.speculative_config.method = "dflash"
+
+        # Mock TPUModelRunner attributes
+        self.runner.input_batch = MagicMock()
+        self.runner.input_batch.req_ids = ["req-1", "req-2"]
+        self.runner.requests = {
+            "req-1": MagicMock(),
+            "req-2": MagicMock(),
+        }
+        self.runner.mesh = self.mock_mesh
+        self.runner.kv_caches = MagicMock()
+
+        # Mock drafter methods
+        mock_attn_metadata = MagicMock()
+        mock_target_token_ids = MagicMock()
+        mock_last_token_indices = MagicMock()
+        mock_target_hidden_states = MagicMock()
+        self.runner.drafter.prepare_inputs.return_value = (
+            mock_target_hidden_states,
+            mock_target_token_ids,
+            mock_last_token_indices,
+            mock_attn_metadata,
+        )
+        mock_draft_token_ids = [[10, 11], [20, 21]]
+        self.runner.drafter.propose.return_value = (
+            self.runner.kv_caches,
+            mock_draft_token_ids,
+        )
+
+        # Inputs
+        aux_hidden_states = MagicMock()
+        attn_metadata = MagicMock()
+        attn_metadata.seq_lens.shape = [2]
+        spec_decode_metadata = MagicMock(spec=SpecDecodeMetadata)
+        spec_decode_metadata.req_indices_dp = {0: [0, 1]}
+        spec_decode_metadata.draft_lengths_cpu = np.array([2, 3])
+        last_sampled_token_id = MagicMock()
+        num_rejected_tokens = MagicMock()
+        discard_sampled_tokens_req_indices = []
+        scheduler_output = MagicMock()
+        input_ids = MagicMock()
+        hidden_states = MagicMock()
+
+        # 2. ===== Act =====
+        with patch(
+                "tpu_inference.runner.speculative_decoding_manager.device_array",
+                side_effect=lambda mesh, x, **kwargs: x):
+            result = self.runner.speculative_decoding_manager.propose_dflash_draft_token_ids(
+                spec_decode_metadata,
+                last_sampled_token_id,
+                num_rejected_tokens,
+                discard_sampled_tokens_req_indices,
+                aux_hidden_states,
+                attn_metadata,
+                scheduler_output,
+                input_ids,
+                async_scheduling=False,
+                hidden_states=hidden_states,
+            )
+
+        # 3. ===== Assert =====
+        assert result == [[10, 11], [20, 21]]
+        self.runner.drafter.prepare_inputs.assert_called_once()
+        self.runner.drafter.propose.assert_called_once()
+
+    def test_propose_eagle3_draft_token_ids_mtp_hybrid_metadata_and_aux_hidden(
+            self):
+        """For method='mtp' on hybrid models, propose_eagle3_draft_token_ids
+        must select draft_layer.0's AttentionMetadata (not layer.0's Mamba
+        metadata) and prefer non-empty aux_hidden_states (pre-norm trunk hidden
+        state) over post-norm hidden_states."""
+        self.runner.drafter = MagicMock(spec=Eagle3Proposer)
+        self.runner.speculative_config.method = "mtp"
+
+        self.runner.input_batch = MagicMock()
+        self.runner.input_batch.req_ids = ["req-1", "req-2"]
+        self.runner.requests = {
+            "req-1": MagicMock(),
+            "req-2": MagicMock(),
+        }
+        self.runner.mesh = self.mock_mesh
+        self.runner.kv_caches = MagicMock()
+
+        from tpu_inference.layers.common.attention_metadata import (
+            AttentionMetadata, MambaMetadata)
+
+        mamba_meta = MagicMock(name="mamba_meta")
+        mamba_meta.seq_lens.shape = [2]
+        draft_meta = AttentionMetadata(
+            input_positions=np.zeros((4, ), dtype=np.int32),
+            block_tables=np.zeros((8, ), dtype=np.int32),
+            seq_lens=np.array([2, 2], dtype=np.int32),
+            query_start_loc=np.array([0, 2, 4], dtype=np.int32),
+            request_distribution=np.array([0, 0, 2], dtype=np.int32),
+            mamba=MambaMetadata(
+                state_indices=np.zeros((2, ), dtype=np.int32),
+                read_offsets=np.zeros((2, ), dtype=np.int32),
+            ),
+            padded_num_reqs=2,
+        )
+        grouped_attn_metadata = {
+            "layer.0": mamba_meta,
+            "layer.3": mamba_meta,
+            "draft_layer.0": draft_meta,
+        }
+
+        def fake_prepare_inputs(meta, *args, **kwargs):
+            return (MagicMock(), MagicMock(), MagicMock(), meta)
+
+        self.runner.drafter.prepare_inputs.side_effect = fake_prepare_inputs
+        self.runner.drafter.propose.return_value = (
+            self.runner.kv_caches,
+            [[10, 11], [20, 21]],
+        )
+
+        spec_decode_metadata = MagicMock(spec=SpecDecodeMetadata)
+        spec_decode_metadata.req_indices_dp = {0: [0, 1]}
+        pre_norm_hidden = MagicMock(name="pre_norm_hidden")
+        post_norm_hidden = MagicMock(name="post_norm_hidden")
+
+        with patch(
+                "tpu_inference.runner.speculative_decoding_manager.device_array",
+                side_effect=lambda mesh, x, **kwargs: x):
+            self.runner.speculative_decoding_manager.propose_eagle3_draft_token_ids(
+                spec_decode_metadata=spec_decode_metadata,
+                last_sampled_token_id=MagicMock(),
+                num_rejected_tokens=MagicMock(),
+                discard_sampled_tokens_req_indices=[],
+                aux_hidden_states=[pre_norm_hidden],
+                attn_metadata=grouped_attn_metadata,
+                scheduler_output=MagicMock(),
+                input_ids=MagicMock(),
+                async_scheduling=False,
+                hidden_states=post_norm_hidden,
+            )
+
+        call_args = self.runner.drafter.prepare_inputs.call_args[0]
+        passed_meta = call_args[0]
+        assert passed_meta is draft_meta
+        propose_kwargs = self.runner.drafter.propose.call_args[1]
+        assert propose_kwargs["attn_metadata"] is draft_meta
+        assert isinstance(call_args[2], tuple)
+        assert call_args[2] == (pre_norm_hidden, )
+
+        # When aux_hidden_states is empty, fall back to (hidden_states,).
+        self.runner.drafter.prepare_inputs.reset_mock()
+        with patch(
+                "tpu_inference.runner.speculative_decoding_manager.device_array",
+                side_effect=lambda mesh, x, **kwargs: x):
+            self.runner.speculative_decoding_manager.propose_eagle3_draft_token_ids(
+                spec_decode_metadata=spec_decode_metadata,
+                last_sampled_token_id=MagicMock(),
+                num_rejected_tokens=MagicMock(),
+                discard_sampled_tokens_req_indices=[],
+                aux_hidden_states=(),
+                attn_metadata=grouped_attn_metadata,
+                scheduler_output=MagicMock(),
+                input_ids=MagicMock(),
+                async_scheduling=False,
+                hidden_states=post_norm_hidden,
+            )
+
+        call_args_empty = self.runner.drafter.prepare_inputs.call_args[0]
+        assert call_args_empty[2] == (post_norm_hidden, )

@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 
 MXFP4_BLOCK_SIZE = 32
+MXFP4_REQUANTIZED_BLOCK_SIZE = 512
 
 
 def quantize_tensor_to_mxfp4_packed(
@@ -94,6 +95,39 @@ def u32_unpack_i4(u32_packed_i4: jax.Array) -> jax.Array:
     # Shift by 8 to get centered int4 values
     unpacked = (unpacked - 8).astype(jnp.int4)
     return jnp.reshape(unpacked, u32_packed_i4.shape[:-1] + (-1, ))
+
+
+def unpack_wna16_linear_weight(
+    weight_packed: jax.Array,
+    weight_scale: jax.Array,
+    in_features: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Unpack a compressed-tensors ``pack-quantized`` 4-bit linear weight.
+
+    compressed-tensors stores a symmetric int4 weight of logical shape
+    ``[out, in]`` as int32 words of shape ``[out, ceil(in / 8)]``: word ``j``
+    holds columns ``8j .. 8j + 7``, lowest nibble first, each biased by +8.
+    The scale is ``[out, in // group_size]`` (``[out, 1]`` for channelwise).
+
+    The packed words must stay integer end to end: routing them through
+    float32 rounds any word above 2**24 and destroys its nibbles.
+
+    Args:
+        weight_packed: int32 packed weight, ``[out, ceil(in / 8)]``.
+        weight_scale: Per-group scale, ``[out, in // group_size]``.
+        in_features: Logical input size, used to drop the padding nibbles of
+            the last word.
+
+    Returns:
+        ``(weight, scale)`` in JAX matmul layout: int4 ``[in, out]`` and
+        ``[in // group_size, out]``.
+    """
+    if not jnp.issubdtype(weight_packed.dtype, jnp.integer):
+        raise TypeError(
+            f"Packed int4 weights must be an integer dtype, got "
+            f"{weight_packed.dtype}; a float round-trip corrupts the nibbles.")
+    weight = u32_unpack_i4(weight_packed)[:, :in_features]
+    return weight.T, weight_scale.T
 
 
 def dequantize_tensor(
@@ -196,7 +230,6 @@ def quantize_tensor(
     tensor: jax.Array,
     axis: int | tuple | None = -1,
     block_size: int | None = None,
-    clip_percentile: float | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Quantize tensor.
 
@@ -205,7 +238,6 @@ def quantize_tensor(
         tensor: Unquantized tensor
         axis: Axis to perform quantization. None denotes per-tensor.
         block_size: Specify block quantization size.
-        clip_percentile: If set, clip outliers per block before computing scale.
 
     Returns:
         Tensor quantized to dtype.
@@ -243,13 +275,6 @@ def quantize_tensor(
         # Flatten list of lists that contains (num_blocks, block).
         blocked_shape = list(itertools.chain(*blocked_shape))
         tensor = tensor.reshape(blocked_shape)
-
-    if clip_percentile is not None and block_size is not None:
-        clip_vals = jnp.percentile(jnp.abs(tensor),
-                                   clip_percentile,
-                                   axis=tuple(axis),
-                                   keepdims=True)
-        tensor = jnp.clip(tensor, -clip_vals, clip_vals)
 
     if jnp.issubdtype(dtype, jnp.integer):
         dtype_info = jnp.iinfo(dtype)

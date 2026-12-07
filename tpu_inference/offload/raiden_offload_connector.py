@@ -200,11 +200,6 @@ class RaidenRequestTracker:
         if len(new_token_ids) == 1:
             self.is_decode_phase = True
 
-    def reset_after_preempt(self):
-        self.block_ids = []
-        self.token_ids = []
-        self.is_decode_phase = False
-
 
 class RaidenOffloadConnector(KVConnectorBase_V1):
     """Manages KV cache offloading via Raiden libraries."""
@@ -379,8 +374,10 @@ class RaidenOffloadConnectorScheduler:
 
             for i in range(load_start_idx,
                            load_start_idx + num_blocks_to_load):
-                _, raiden_ids = matched[i]
-                r_id = raiden_ids[0]
+                # lookup() returns a single RaidenBlockID per hash; its
+                # job_name/replica/data_name/data_replica_idx convenience
+                # properties delegate to the wrapped RaidenId.
+                _, r_id = matched[i]
                 src_chunk_ids.append(r_id.data_replica_idx)
                 src_locators.append(
                     RaidenLocator(r_id.job_name, r_id.job_replica_id,
@@ -531,7 +528,10 @@ class RaidenOffloadConnectorScheduler:
 
             num_total = min(request.num_computed_tokens + num_new_tokens,
                             _request.num_tokens)
-            tokens_for_tracker = request.prompt_token_ids[:num_total]
+            # prefill_token_ids also holds the tokens a resumed request had
+            # generated before it was preempted; its old tracker (if any) is
+            # replaced below since all of its blocks were reallocated.
+            tokens_for_tracker = request.prefill_token_ids[:num_total]
             initial_save = max(request.num_computed_tokens, num_external_hits)
 
             tracker = RaidenRequestTracker(
@@ -556,8 +556,6 @@ class RaidenOffloadConnectorScheduler:
             if _request is None:
                 continue
             tracker = self._request_trackers[req_id]
-            if req_id in cached_reqs.resumed_req_ids:
-                tracker.reset_after_preempt()
 
             num_new = scheduler_output.num_scheduled_tokens[req_id]
             cur_total = min(_request.num_computed_tokens + num_new,
@@ -608,25 +606,25 @@ class RaidenOffloadConnectorScheduler:
                         locator = RaidenLocator(self.job_name,
                                                 self.job_replica_id,
                                                 self.data_name, cid)
-                        # 1. Insert into C++ metadata lookup store
-                        # 1. Insert into C++ logical store and process evictions
+                        # 1. Insert into C++ logical store and process evictions.
+                        # KVCacheStore maps a single RaidenBlockID per block
+                        # hash, so slices is a flat list (one id per hash) and
+                        # each evicted entry is a single RaidenBlockID.
                         all_inserted, evicted = self.kv_store.insert(
-                            [h], [[locator.to_raiden_id()]], on_host=True)
+                            [h], [locator.to_raiden_id()], on_host=True)
                         if all_inserted:
                             self.metrics_collector.record_insertion(1)
 
                             # Handle C++ LRU evictions immediately
                             if evicted:
-                                for evict_hash, evict_slices in evicted:
-                                    for slice_id in evict_slices:
-                                        evict_cid = slice_id.data_replica_idx
-                                        self._pending_unlocks_to_send.append(
-                                            evict_cid)
-                                        self.metrics_collector.record_eviction(
-                                            1)
-                                        logger.debug(
-                                            f"[RaidenOffload] C++ Eviction: Staging physical unlock for chunk {evict_cid} (hash {evict_hash})"
-                                        )
+                                for evict_hash, evict_slice in evicted:
+                                    evict_cid = evict_slice.data_replica_idx
+                                    self._pending_unlocks_to_send.append(
+                                        evict_cid)
+                                    self.metrics_collector.record_eviction(1)
+                                    logger.debug(
+                                        f"[RaidenOffload] C++ Eviction: Staging physical unlock for chunk {evict_cid} (hash {evict_hash})"
+                                    )
 
                 if not pending_hashes:
                     self._pending_save_hashes.pop(req_id, None)

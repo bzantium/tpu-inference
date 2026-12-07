@@ -11,13 +11,36 @@ import torch
 from vllm.lora.request import LoRARequest
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, SamplingType
-from vllm.utils.collection_utils import swap_dict_values
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
+from tpu_inference import envs
+from tpu_inference.core.hybrid_coordinator import \
+    MIN_ALIGN_MAMBA_SCHED_BLOCKS_PER_RANK
+from tpu_inference.layers.common.attention_metadata import \
+    MAMBA_READ_OFFSET_FROM_BLOCK_TABLE
 from tpu_inference.runner.block_table import MultiGroupBlockTable
 
 _SAMPLING_EPS = 1e-5
+
+
+def swap_dict_values(obj: dict, key1: Any, key2: Any) -> None:
+    """Swap the values of two keys, keeping a missing key missing.
+
+    Copied from vllm.utils.collection_utils, which upstream removed in
+    vllm-project/vllm#63373.
+    """
+    v1 = obj.get(key1)
+    v2 = obj.get(key2)
+    if v1 is not None:
+        obj[key2] = v1
+    else:
+        obj.pop(key2, None)
+    if v2 is not None:
+        obj[key1] = v2
+    else:
+        obj.pop(key1, None)
+
 
 # TODO(xiang): fix cpu tensor init
 
@@ -35,6 +58,10 @@ class CachedRequestState(NewRequestData):
     # [num_prompt_tokens-1, ...]. Set to None when prefill completes.
     in_progress_prompt_logprobs_cpu: Optional[tuple] = None
     mamba_state_slot: Optional[int] = None
+    # Last verify-window checkpoint offset (0..num_spec_tokens), or
+    # MAMBA_READ_OFFSET_FROM_BLOCK_TABLE (-1) before any verify window / after
+    # prefill (reads from block table in align mode; clamps to 0 otherwise).
+    mamba_read_offset: int = MAMBA_READ_OFFSET_FROM_BLOCK_TABLE
 
     def __post_init__(self):
         self.num_prompt_tokens = len(self.prompt_token_ids)
@@ -48,6 +75,10 @@ class CachedRequestState(NewRequestData):
             return self.prompt_token_ids[idx]
         else:
             return self.output_token_ids[idx - self.num_prompt_tokens]
+
+    def reset_mamba_state(self) -> None:
+        self.mamba_state_slot = None
+        self.mamba_read_offset = MAMBA_READ_OFFSET_FROM_BLOCK_TABLE
 
 
 class InputBatch:
@@ -65,6 +96,7 @@ class InputBatch:
         dp_size: int = 1,
     ):
         self.is_spec_decode = is_spec_decode
+        self.num_speculative_tokens = num_speculative_tokens
         self.max_num_reqs = max_num_reqs
         self.dp_size = dp_size
         self.max_model_len = max_model_len
@@ -158,6 +190,16 @@ class InputBatch:
         # physical slot. Indexing the cache by the moving `req_idx` would
         # read stale state; indexing by `mamba_state_indices_cpu[req_idx]`
         # reads the slot that actually holds this request's state.
+        #
+        # With speculative decoding, each request owns a *group* of
+        # `num_speculative_tokens + 1` consecutive slots; the tracked slot id
+        # is the group's base. During a verify step the GDN kernel writes one
+        # state checkpoint per window position into `base + t`, and the next
+        # step reads its initial state from `base + (num_accepted - 1)`.
+        # Rejected drafts are thus rolled back by *selection*, never by
+        # copying. Without spec decode the stride is 1 (one slot per
+        # request), matching the original layout.
+        #
         # Initial pool size is based on max_num_reqs rounded up to dp_size;
         # init_mamba_pools() resizes after KV cache allocation is known.
         self.mamba_state_indices_cpu = np.zeros(max_num_reqs, dtype=np.int32)
@@ -165,32 +207,76 @@ class InputBatch:
         # get slots within that rank's shard of the device-side state array.
         # Matches the sharding in kv_cache_manager: mamba_num_blocks is
         # rounded up to dp_size, then split evenly across ranks.
-        mamba_num_blocks = ((max_num_reqs + dp_size) // dp_size) * dp_size
-        self._mamba_local_slots = mamba_num_blocks // dp_size
+        self.mamba_slot_stride = num_speculative_tokens + 1
+        max_num_reqs_per_rank = (max_num_reqs + dp_size - 1) // dp_size
+        self._mamba_local_slots = (
+            max_num_reqs_per_rank * self.mamba_slot_stride + 1)
+        # Rank-local start of request slot groups: 1 normally (after null slot
+        # 0), or the top scratch region in align+spec mode (`init_mamba_pools`).
+        self._mamba_first_group_local = 1
         self._free_mamba_slots_per_rank: list[list[int]] = []
-        for k in range(dp_size):
-            base = k * self._mamba_local_slots
-            self._free_mamba_slots_per_rank.append(
-                list(range(base + self._mamba_local_slots - 1, base, -1)))
+        self._build_mamba_pools()
 
         # for pooling models
         self.pooling_params: dict[str, PoolingParams] = {}
         self.pooling_states: dict[str, PoolingStates] = {}
         self.has_mamba_layers = False
 
-    def init_mamba_pools(self, mamba_num_blocks: int) -> None:
+    def _build_mamba_pools(self) -> None:
+        """Build the per-rank free pools of slot-group base ids.
+
+        Within each rank's `_mamba_local_slots` shard, slot 0 is the null
+        block and groups of `mamba_slot_stride` consecutive slots follow,
+        starting at `_mamba_first_group_local`.
+        The pool holds group *bases*; `.pop()` returns the lowest free base
+        first (matching the original ascending hand-out order).
+        """
+        stride = self.mamba_slot_stride
+        first = self._mamba_first_group_local
+        num_groups = (self._mamba_local_slots - first) // stride
+        self._free_mamba_slots_per_rank = []
+        for k in range(self.dp_size):
+            base = k * self._mamba_local_slots
+            self._free_mamba_slots_per_rank.append([
+                base + first + g * stride for g in reversed(range(num_groups))
+            ])
+
+    def init_mamba_pools(self,
+                         mamba_num_blocks: int,
+                         scratch_slots_per_rank: int = 0) -> None:
         """Reinitialize mamba slot pools with the actual device block count.
 
         Called after KV cache init, when the true mamba_num_blocks is known
         (compact-mamba may have been skipped, giving fewer blocks than the
         default estimate based on max_num_reqs).
+
+        Args:
+            mamba_num_blocks: Total mamba state rows across all DP ranks.
+            scratch_slots_per_rank: If non-zero, reserve the top rows of each
+                rank's shard for spec-decode scratch groups and leave the lower
+                rows to the scheduler.
         """
         self._mamba_local_slots = mamba_num_blocks // self.dp_size
-        self._free_mamba_slots_per_rank = []
-        for k in range(self.dp_size):
-            base = k * self._mamba_local_slots
-            self._free_mamba_slots_per_rank.append(
-                list(range(base + self._mamba_local_slots - 1, base, -1)))
+        if scratch_slots_per_rank > 0:
+            first = self._mamba_local_slots - scratch_slots_per_rank
+            if first < MIN_ALIGN_MAMBA_SCHED_BLOCKS_PER_RANK:
+                raise ValueError(
+                    f"Mamba scratch region ({scratch_slots_per_rank} rows) "
+                    f"leaves {first} scheduler row(s) in a "
+                    f"{self._mamba_local_slots}-row shard; align mode "
+                    f"requires at least "
+                    f"{MIN_ALIGN_MAMBA_SCHED_BLOCKS_PER_RANK} "
+                    f"(null block + 2 blocks).")
+            self._mamba_first_group_local = first
+        else:
+            self._mamba_first_group_local = 1
+        self._build_mamba_pools()
+
+    def is_valid_mamba_slot_base(self, slot: int) -> bool:
+        """True iff `slot` is a valid group base (not a null block)."""
+        local = slot % self._mamba_local_slots
+        first = self._mamba_first_group_local
+        return local >= first and (local - first) % self.mamba_slot_stride == 0
 
     def release_mamba_slot(self, slot: Optional[int]) -> None:
         if slot is None:
@@ -198,6 +284,10 @@ class InputBatch:
         slot = int(slot)
         if slot == 0 or slot % self._mamba_local_slots == 0:
             return
+        assert self.is_valid_mamba_slot_base(slot), (
+            f"Released mamba slot {slot} is not a group base "
+            f"(local_slots={self._mamba_local_slots}, "
+            f"stride={self.mamba_slot_stride})")
         rank = slot // self._mamba_local_slots
         pool = self._free_mamba_slots_per_rank[rank]
         if slot not in pool:
@@ -226,9 +316,11 @@ class InputBatch:
                     f"Active mamba batch has a hole at index {req_index}")
             slot = int(self.mamba_state_indices_cpu[req_index])
             active_slots.append(slot)
-            if slot <= 0 or slot % self._mamba_local_slots == 0:
+            if slot <= 0 or not self.is_valid_mamba_slot_base(slot):
                 raise AssertionError(
-                    f"Request {req_id} has invalid mamba slot {slot}")
+                    f"Request {req_id} has invalid mamba slot {slot} "
+                    f"(local_slots={self._mamba_local_slots}, "
+                    f"stride={self.mamba_slot_stride})")
             if slot in free_slots:
                 raise AssertionError(
                     f"Active request {req_id} uses free mamba slot {slot}")
@@ -652,6 +744,12 @@ class InputBatch:
     @property
     def all_greedy(self) -> bool:
         return len(self.random_reqs) == 0
+
+    @property
+    def max_decode_tokens(self) -> int:
+        if self.is_spec_decode and envs.USE_BATCHED_RPA_KERNEL:
+            return self.num_speculative_tokens + 1
+        return 1
 
     @property
     def max_num_logprobs(self) -> Optional[int]:
