@@ -124,6 +124,13 @@ class TestTpuPlatform:
                 in TpuPlatform.additional_env_vars)
         assert "MOE_FOLD_ROUTING_INTO_DISPATCH" in envs.environment_variables
 
+    def test_additional_env_vars_covers_wna16_matmul_kernel(self):
+        """The workers pick the linear kernel at layer init, so they must see
+        the flag."""
+        assert ("ENABLE_WNA16_MATMUL_KERNEL"
+                in TpuPlatform.additional_env_vars)
+        assert "ENABLE_WNA16_MATMUL_KERNEL" in envs.environment_variables
+
     def test_additional_env_vars_covers_full_kvcache_for_sliding_window(self):
         """The workers build the KV cache specs, so they must see the flag."""
         assert ("USE_FULL_KVCACHE_FOR_SLIDING_WINDOW"
@@ -134,6 +141,14 @@ class TestTpuPlatform:
         "name", ["MOE_TC_PERMUTE", "MOE_TC_PERMUTE_CAPACITY_FACTOR"])
     def test_additional_env_vars_covers_moe_tc_permute(self, name):
         """Workers trace the TensorCore permute, so they need both env vars."""
+        assert name in TpuPlatform.additional_env_vars
+        assert name in envs.environment_variables
+
+    @pytest.mark.parametrize(
+        "name", ["MOE_RAGGED_A2A", "MOE_RAGGED_A2A_CAPACITY_FACTOR"])
+    def test_additional_env_vars_covers_moe_ragged_a2a(self, name):
+        """Workers trace ragged all-to-all MoE routing, so they need its env
+        vars."""
         assert name in TpuPlatform.additional_env_vars
         assert name in envs.environment_variables
 
